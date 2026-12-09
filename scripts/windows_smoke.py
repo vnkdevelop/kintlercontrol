@@ -332,6 +332,8 @@ async def desktop_checks(
         assert not blocked["ok"], blocked
         image = await session.call_tool("screenshot", {"node": node})
         assert not image.isError and any(isinstance(item, ImageContent) for item in image.content)
+        if sys.platform != "win32":
+            raise RuntimeError("Windows desktop checks must run on Windows")
         user32 = ctypes.windll.user32
         user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
         user32.FindWindowW.restype = ctypes.c_void_p

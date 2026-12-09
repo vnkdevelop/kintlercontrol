@@ -44,6 +44,8 @@ def test_invalid_kill(args: dict):
 
 
 def test_application_filter_runs_before_limit_and_keeps_exact_identity(monkeypatch):
+    monkeypatch.setattr(os, "getpid", lambda: 400)
+    monkeypatch.setattr(os, "getppid", lambda: 401)
     rows = [
         {"pid": 10, "name": "service.exe"},
         {"pid": 200, "name": "application.exe"},
