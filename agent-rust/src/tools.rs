@@ -2,9 +2,11 @@ use crate::{
     identity::Config,
     transfer::{Transfers, digest},
 };
+use agent_desktop_core::Deadline;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
     process::Stdio,
@@ -20,8 +22,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME, RECT},
-    Graphics::Gdi::*,
+    Foundation::{CloseHandle, FILETIME, HWND, RECT},
+    Graphics::{
+        Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        Gdi::*,
+    },
     System::{JobObjects::*, Threading::*},
     UI::{Shell::IsUserAnAdmin, WindowsAndMessaging::*},
 };
@@ -62,7 +67,103 @@ fn process_created(pid: u32) -> Option<f64> {
     }
 }
 
+unsafe extern "system" fn application_window(handle: HWND, data: isize) -> i32 {
+    unsafe {
+        if handle == GetShellWindow()
+            || IsWindowVisible(handle) == 0
+            || GetWindowTextLengthW(handle) <= 0
+        {
+            return 1;
+        }
+        let style = GetWindowLongW(handle, GWL_EXSTYLE) as u32;
+        if style & WS_EX_TOOLWINDOW != 0
+            || (!GetWindow(handle, GW_OWNER).is_null() && style & WS_EX_APPWINDOW == 0)
+        {
+            return 1;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            handle,
+            DWMWA_CLOAKED as u32,
+            (&mut cloaked as *mut u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+        ) == 0
+            && cloaked != 0
+        {
+            return 1;
+        }
+        let mut pid = 0;
+        GetWindowThreadProcessId(handle, &mut pid);
+        if pid > 4 {
+            (*(data as *mut BTreeSet<u32>)).insert(pid);
+        }
+        1
+    }
+}
+
+fn application_pids() -> Result<BTreeSet<u32>> {
+    let mut pids = BTreeSet::new();
+    if unsafe {
+        EnumWindows(
+            Some(application_window),
+            (&mut pids as *mut BTreeSet<u32>) as isize,
+        )
+    } == 0
+    {
+        bail!("Open application windows could not be listed");
+    }
+    Ok(pids)
+}
+
+fn same_application(current: &sysinfo::Process, parent: &sysinfo::Process) -> bool {
+    match (current.exe(), parent.exe()) {
+        (Some(current), Some(parent)) => {
+            current.to_string_lossy().to_lowercase() == parent.to_string_lossy().to_lowercase()
+        }
+        _ => current
+            .name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&parent.name().to_string_lossy()),
+    }
+}
+
+fn application_root(pid: u32, system: &System, excluded: &BTreeSet<u32>) -> u32 {
+    let mut current = pid;
+    let mut visited = BTreeSet::new();
+    while visited.insert(current) {
+        let Some(process) = system.process(Pid::from_u32(current)) else {
+            break;
+        };
+        let Some(parent) = process.parent() else {
+            break;
+        };
+        let parent_pid = parent.as_u32();
+        if parent_pid <= 4 || excluded.contains(&parent_pid) {
+            break;
+        }
+        let Some(parent_process) = system.process(parent) else {
+            break;
+        };
+        if !same_application(process, parent_process) {
+            break;
+        }
+        current = parent_pid;
+    }
+    current
+}
+
 fn processes(args: &Value) -> Result<Value> {
+    let applications_only = match args.get("applications_only") {
+        None => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| anyhow!("applications_only must be a boolean"))?,
+    };
+    let pids = if applications_only {
+        Some(application_pids()?)
+    } else {
+        None
+    };
     let mut system = System::new_all();
     std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
     system.refresh_all();
@@ -70,7 +171,40 @@ fn processes(args: &Value) -> Result<Value> {
     if !(1..=500).contains(&limit) {
         bail!("Invalid process limit");
     }
-    let mut values=system.processes().iter().map(|(pid,p)|json!({"pid":pid.as_u32(),"name":p.name().to_string_lossy(),"user":p.user_id().map(|u|format!("{u:?}")).unwrap_or_default(),"ram":p.memory(),"cpu":p.cpu_usage(),"created":process_created(pid.as_u32()).unwrap_or(p.start_time() as f64)})).collect::<Vec<_>>();
+    let mut excluded = BTreeSet::from([std::process::id()]);
+    if let Some(parent) = system
+        .process(Pid::from_u32(std::process::id()))
+        .and_then(|p| p.parent())
+    {
+        excluded.insert(parent.as_u32());
+    }
+    let roots = pids.as_ref().map(|pids| {
+        pids.iter()
+            .filter(|pid| !excluded.contains(*pid))
+            .map(|pid| {
+                let root = application_root(*pid, &system, &excluded);
+                if !excluded.contains(&root) && process_created(root).is_some() {
+                    root
+                } else {
+                    *pid
+                }
+            })
+            .collect::<BTreeSet<_>>()
+    });
+    let mut values = system.processes().iter().filter_map(|(pid, p)| {
+        if roots.as_ref().is_some_and(|roots| !roots.contains(&pid.as_u32())) {
+            return None;
+        }
+        let created = process_created(pid.as_u32());
+        if applications_only && created.is_none() {
+            return None;
+        }
+        let mut row = json!({"pid":pid.as_u32(),"name":p.name().to_string_lossy(),"user":p.user_id().map(|u|format!("{u:?}")).unwrap_or_default(),"ram":p.memory(),"cpu":p.cpu_usage(),"created":created.unwrap_or(p.start_time() as f64)});
+        if applications_only {
+            row["is_application"] = json!(true);
+        }
+        Some(row)
+    }).collect::<Vec<_>>();
     let sort = args["sort"].as_str().unwrap_or("ram");
     if !["ram", "cpu", "pid"].contains(&sort) {
         bail!("Invalid process sort");
@@ -87,7 +221,7 @@ fn processes(args: &Value) -> Result<Value> {
         }
     });
     values.truncate(limit as usize);
-    Ok(json!({"ok":true,"processes":values}))
+    Ok(json!({"ok":true,"processes":values,"applications_only":applications_only}))
 }
 
 fn kill(args: &Value) -> Result<Value> {
@@ -495,6 +629,18 @@ pub async fn execute(
     if !config.tools.contains(&tool) {
         bail!("Tool disabled by device owner");
     }
+    if tool == "open" && args.get("list").is_some() {
+        if args.as_object().is_none_or(|value| {
+            value.len() != 1 || value.get("list").and_then(Value::as_bool) != Some(true)
+        }) {
+            bail!("Invalid open arguments");
+        }
+        return Ok(json!({
+            "ok": true,
+            "applications": crate::applications::list_installed(Deadline::standard()?)?,
+            "applications_listed": true
+        }));
+    }
     if tool == "open" || tool == "desktop" {
         return desktop_process(&tool, args, &config, &envelope, cancel).await;
     }
@@ -654,4 +800,75 @@ pub async fn execute(
         _ => Err(anyhow!("Unknown tool")),
     })
     .await?
+}
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+
+    #[test]
+    fn application_windows_exclude_hidden_tool_owned_and_cloaked_windows() {
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let wide = |value: &str| value.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
+        let class = wide("STATIC");
+        let title = wide("Kintler process filter fixture");
+        let window = Window(unsafe {
+            CreateWindowExW(
+                0,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                100,
+                100,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        });
+        assert!(!window.0.is_null());
+        let selected = || {
+            let mut pids = BTreeSet::new();
+            unsafe { application_window(window.0, (&mut pids as *mut BTreeSet<u32>) as isize) };
+            pids.contains(&std::process::id())
+        };
+        assert!(!selected());
+        unsafe { ShowWindow(window.0, SW_SHOWNOACTIVATE) };
+        assert!(selected());
+        unsafe { ShowWindow(window.0, SW_MINIMIZE) };
+        assert!(selected());
+        unsafe { SetWindowLongW(window.0, GWL_EXSTYLE, WS_EX_TOOLWINDOW as i32) };
+        assert!(!selected());
+        unsafe {
+            SetWindowLongW(window.0, GWL_EXSTYLE, 0);
+            SetWindowLongPtrW(window.0, GWLP_HWNDPARENT, GetDesktopWindow() as isize);
+        }
+        assert!(!selected());
+        unsafe { SetWindowLongW(window.0, GWL_EXSTYLE, WS_EX_APPWINDOW as i32) };
+        assert!(selected());
+        let cloak = 1u32;
+        let status = unsafe {
+            windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(
+                window.0,
+                windows_sys::Win32::Graphics::Dwm::DWMWA_CLOAK as u32,
+                (&cloak as *const u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if status == 0 {
+            assert!(!selected());
+        }
+    }
+
+    #[test]
+    fn application_filter_requires_boolean() {
+        assert!(processes(&json!({"applications_only":"true"})).is_err());
+    }
 }

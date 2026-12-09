@@ -10,9 +10,9 @@
 | `sysinfo(node)` | Подробные ОС/ресурсы/диски/сеть/права — только когда нужны по задаче, не обязательная проверка перед каждым действием. |
 | `shell(node, command, interpreter="cmd", cwd=".", timeout=120)` | Windows — cmd, Linux — bash. PowerShell только если разрешён правилами. Таймаут 1–120 секунд. Новый процесс на каждый вызов, вывод ограничен. |
 | `message(node, text)` | Явно запрошенный текст на интерактивном Windows desktop. До 2000 символов; использует shell/PowerShell, не повышает права; ждёт OK/отмену или 120 секунд. |
-| `open(node, app, arguments=[])` | Запуск приложения на выбранном ПК: имя EXE или путь, аргументы отдельными строками, без shell. Нужны open и интерактивный desktop. Принятый запуск не доказывает выполнение последующей задачи. |
+| `open(node, app, arguments=[])` | Запуск приложения на выбранном ПК: имя EXE или путь, аргументы отдельными строками, без shell. Нужны open и интерактивный desktop. Controller также умеет `open(node, list=true)` для поиска Start menu/App Paths перед запуском. Принятый запуск не доказывает выполнение последующей задачи. |
 | `desktop(node, action, params={}, headed=False, timeout=60)` | Встроенный Windows agent-desktop: help, компактное дерево, поиск/refs, ввод, клики, курсор, drag, ожидание, batch до 16 шагов. Нужны desktop; физический ввод — headed=True. Цикл задачи выполняет ИИ, не сервис. |
-| `ps(node, sort="ram", limit=100)` | ram/cpu/pid; limit 1–500. PID сохраняется вместе с created. |
+| `ps(node, sort="ram", limit=100)` | ram/cpu/pid; limit 1–500. PID сохраняется вместе с created. Controller `/kill` запрашивает `applications_only=true`: одно приложение на строку, дочерние процессы сгруппированы под корнем. |
 | `kill(node, pid, created, force=False)` | Только разрешённый процесс; PID/created из свежего ps именно этого устройства. Native Windows может завершать сразу даже с force=False. |
 | `upload(node, local_path, remote_path, overwrite=False)` | Controller host → workspace устройства; SHA-256 проверяется автоматически. |
 | `download(node, remote_path, local_path, overwrite=False)` | Workspace устройства → Controller host; SHA-256 и атомарная запись. |

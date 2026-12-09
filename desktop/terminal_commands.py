@@ -30,8 +30,8 @@ COMMANDS = (
     CommandSpec("message", "Показать окно с вашим текстом на Windows-ПК", "/message ваш текст"),
     CommandSpec(
         "open",
-        "Открыть приложение на выбранном ПК",
-        '/open notepad.exe | /open "путь к приложению.exe" [аргументы]',
+        "Найти и открыть приложение на выбранном ПК",
+        '/open | /open notepad.exe | /open "путь к приложению.exe" [аргументы]',
     ),
     CommandSpec(
         "desktop",
@@ -39,7 +39,7 @@ COMMANDS = (
         '/desktop help | /desktop snapshot {"app":"Notepad"}',
     ),
     CommandSpec(
-        "kill", "Выбрать процесс из списка и завершить", "/kill [PID время_создания] [--force]"
+        "kill", "Выбрать открытое приложение и завершить", "/kill [PID время_создания] [--force]"
     ),
     CommandSpec(
         "upload",
@@ -146,9 +146,13 @@ def parse_command(value: str) -> Invocation:
         return Invocation(name, {"text": tail}, value)
     if name == "open":
         tokens = words(tail)
-        if not tokens or not tokens[0].strip():
+        if tokens and not tokens[0].strip():
             raise ValueError(SPECS[name].usage)
-        return Invocation(name, {"app": tokens[0], "arguments": tokens[1:]}, value)
+        return Invocation(
+            name,
+            {"app": tokens[0] if tokens else "", "arguments": tokens[1:]},
+            value,
+        )
     if name == "desktop":
         action, _, payload = tail.strip().partition(" ")
         if not action:

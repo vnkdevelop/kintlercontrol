@@ -1,6 +1,6 @@
 # Kintler protocol v1
 
-## Обязательное подтверждение соединений в backend 1.6.3
+## Обязательное подтверждение соединений в backend 1.6.4
 
 Каждый агентский WebSocket проходит две независимые стадии: проверка HMAC/Ed25519 → решение владельца по конкретному socket/session. До решения сервер не регистрирует активный узел и не маршрутизирует команды. Знакомый публичный ключ не пропускает стадию подтверждения.
 
@@ -106,8 +106,9 @@ Endpoints: `/ws/controller`, `/ws/agent`. Первый серверный frame 
 | tool | args |
 |---|---|
 | shell | `command`, `shell`=cmd/powershell/bash, относительный `cwd` |
+| open | `app` и `arguments` для запуска; `{"list":true}` возвращает установленные приложения Windows (`applications`, `applications_listed=true`) без запуска |
 | sysinfo | `{}` |
-| ps | `sort`=ram/cpu/pid, `limit`=1..500 |
+| ps | `sort`=ram/cpu/pid, `limit`=1..500, `applications_only` bool (по умолчанию false; true — открытые приложения Windows) |
 | kill | `pid`, `created` из ps, `force` bool |
 | screenshot | `monitor` int, 1 — первый, 0 — все; результат содержит workspace path/size/sha256 |
 | registry | `operation`=query/set, `key` с локальным HKLM/HKCU/...; для set: name/value/value_type |
@@ -115,6 +116,10 @@ Endpoints: `/ws/controller`, `/ws/agent`. Первый серверный frame 
 | tasks | operation=list/create; create: name, command; создаётся ONLOGON-задача Windows |
 
 MCP `screenshot` также принимает `local_path` и выполняет последующее скачивание. `upload`/`download` MCP принимают локальные/удалённые пути и используют SDK для всех чанков.
+
+`ps` с `applications_only=true` отбирает процессы по открытым окнам на выбранном Windows-ПК до сортировки и ограничения списка. Свёрнутые окна включаются; скрытые, служебные, cloaked-окна, процессы Agent и его родитель исключаются. Дочерние процессы того же приложения сворачиваются под корневой процесс, поэтому несколько окон и служебных процессов Chrome дают одну строку приложения; `pid`/`created` строки относятся к корневому процессу. Результат подтверждает `applications_only=true`, каждая строка содержит `is_application=true`. Controller `/kill` проверяет подтверждение фильтра; старый Agent, игнорирующий параметр, не превращает список приложений в список всех процессов. На других платформах этот режим возвращает ошибку; обычный `ps` и явный `kill` сохраняют прежнее поведение.
+
+`open` с `{"list":true}` возвращает `applications` (Start menu shortcuts и зарегистрированные App Paths, до 500) и `applications_listed=true`, ничего не запуская. Controller `/open` без имени использует этот список для поиска. Обычный вызов `open` с `app` и `arguments` запускает приложение как раньше; старые Agent отклоняют режим списка, не подменяя его запуском.
 
 ### Upload low-level
 

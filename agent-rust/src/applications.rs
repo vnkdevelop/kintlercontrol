@@ -17,6 +17,7 @@ use windows_sys::Win32::{
     System::{Com::CoTaskMemFree, Environment::ExpandEnvironmentStringsW},
     UI::Shell::{FOLDERID_CommonPrograms, FOLDERID_Programs, SHGetKnownFolderPath},
 };
+use winreg::{RegKey, enums::*};
 
 #[derive(Clone, Debug)]
 pub struct Application {
@@ -212,6 +213,119 @@ pub fn find_installed(name: &str, deadline: Deadline) -> Result<Option<Applicati
     .flatten()
     .collect::<Vec<_>>();
     find_in_folders(name, &folders, deadline)
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct InstalledApplication {
+    pub name: String,
+    pub app: String,
+    pub source: String,
+}
+
+fn app_paths(entries: &mut BTreeMap<String, InstalledApplication>) {
+    for hive in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let Ok(root) = RegKey::predef(hive)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\App Paths")
+        else {
+            continue;
+        };
+        for name in root.enum_keys().flatten() {
+            let Ok(key) = root.open_subkey(&name) else {
+                continue;
+            };
+            let Ok(value) = key.get_value::<String, _>("") else {
+                continue;
+            };
+            let Some(app) = expand(&value).filter(|value| Path::new(value).is_file()) else {
+                continue;
+            };
+            entries
+                .entry(app.to_lowercase())
+                .or_insert(InstalledApplication {
+                    name: name.clone(),
+                    app,
+                    source: "app_paths".to_string(),
+                });
+        }
+    }
+}
+
+pub fn list_installed(deadline: Deadline) -> Result<Vec<InstalledApplication>, AppError> {
+    let folders = [
+        known_folder(&FOLDERID_Programs),
+        known_folder(&FOLDERID_CommonPrograms),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    let mut pending = folders
+        .into_iter()
+        .map(|path| (path, 0))
+        .collect::<Vec<_>>();
+    let mut entries = BTreeMap::new();
+    let mut visited = 0;
+    while let Some((folder, depth)) = pending.pop() {
+        deadline.ensure_remaining()?;
+        let Ok(children) = fs::read_dir(folder) else {
+            continue;
+        };
+        for child in children.flatten() {
+            deadline.ensure_remaining()?;
+            visited += 1;
+            if visited > 10000 {
+                return Err(refused(
+                    ErrorCode::ActionFailed,
+                    "Application search limit reached. Use the full executable path.",
+                ));
+            }
+            let path = child.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if metadata.file_attributes() & 0x400 != 0 {
+                continue;
+            }
+            if metadata.is_dir() {
+                if depth >= 16 {
+                    return Err(refused(
+                        ErrorCode::ActionFailed,
+                        "Application search depth reached. Use the full executable path.",
+                    ));
+                }
+                pending.push((path, depth + 1));
+            } else if metadata.is_file()
+                && path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|value| value.eq_ignore_ascii_case("lnk"))
+            {
+                let Some(name) = path.file_stem().and_then(|value| value.to_str()) else {
+                    continue;
+                };
+                let Some(app) = path.to_str() else {
+                    continue;
+                };
+                entries
+                    .entry(app.to_lowercase())
+                    .or_insert(InstalledApplication {
+                        name: name.to_string(),
+                        app: app.to_string(),
+                        source: "start_menu".to_string(),
+                    });
+            }
+        }
+    }
+    app_paths(&mut entries);
+    let mut values = entries.into_values().collect::<Vec<_>>();
+    values.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.source.cmp(&right.source))
+            .then_with(|| left.app.to_lowercase().cmp(&right.app.to_lowercase()))
+    });
+    values.truncate(500);
+    Ok(values)
 }
 
 #[cfg(test)]

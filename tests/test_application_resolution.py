@@ -4,6 +4,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from agent.modules import applications
 from agent.modules.applications import find_in_folders, short_name
 from agent.modules.desktop import open_application
 from common.protocol import ProtocolError
@@ -59,6 +60,32 @@ def test_no_fuzzy_matching_or_broken_shortcut_launch(tmp_path, monkeypatch):
     assert find_in_folders("zabor.exe", [tmp_path]) is None
     Path(target[0]).unlink()
     assert find_in_folders("ZaborHelper.exe", [tmp_path]) is None
+
+
+def test_installed_application_list_keeps_shortcut_paths_and_deduplicates(tmp_path, monkeypatch):
+    nested = tmp_path / "Vendor"
+    nested.mkdir()
+    for path in (tmp_path / "Zabor.lnk", nested / "Chrome.lnk", tmp_path / "notes.txt"):
+        path.write_bytes(b"fixture")
+    entries = applications.list_in_folders([tmp_path])
+    assert sorted(
+        (entry["name"], Path(entry["app"]).name, entry["source"]) for entry in entries
+    ) == [("Chrome", "Chrome.lnk", "start_menu"), ("Zabor", "Zabor.lnk", "start_menu")]
+    monkeypatch.setattr(applications.sys, "platform", "win32")
+    monkeypatch.setattr(applications, "start_menu_folders", lambda: [tmp_path])
+    monkeypatch.setattr(
+        applications,
+        "app_paths",
+        lambda: [
+            {"name": "Zabor.exe", "app": str(tmp_path / "Zabor.lnk"), "source": "app_paths"},
+            {"name": "notepad.exe", "app": r"C:\Windows\notepad.exe", "source": "app_paths"},
+        ],
+    )
+    listed = applications.list_installed(limit=2)
+    assert [(entry["name"], entry["source"]) for entry in listed] == [
+        ("Chrome", "start_menu"),
+        ("notepad.exe", "app_paths"),
+    ]
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows open adapter")

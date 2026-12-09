@@ -4,13 +4,20 @@ from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from textual.color import Color
 from textual.widgets import Input, Label, OptionList, RichLog, Static
 
 from common.activity import describe_action, display_action, redact
+from common.protocol import TOOLS
 from desktop.console import terminal_console
 from desktop.terminal_agent import TerminalAgent
 from desktop.terminal_commands import COMMANDS, SPECS, parse_command
-from desktop.terminal_controller import PairingDialog, TerminalController
+from desktop.terminal_controller import (
+    ApplicationPicker,
+    ChatTab,
+    PairingDialog,
+    TerminalController,
+)
 from desktop.terminal_theme import BACKGROUND, big_code
 
 
@@ -121,6 +128,149 @@ async def test_manual_approval_and_cancel_are_bound_to_request(tmp_path: Path):
         await pilot.pause()
         output = "".join(line.text for line in app.query_one("#transcript", RichLog).lines)
         assert "Доступ к laptop разрешён. /use — выбрать ПК для работы." in output
+
+
+async def test_tabs_keep_device_and_chat_state_isolated(tmp_path: Path):
+    app = TerminalController(tmp_path / ".env", autoconnect=False)
+    async with app.run_test(size=(110, 36)) as pilot:
+        client = AsyncMock()
+        client.request.return_value = {"status": "ok"}
+        client.tools.return_value = {"tools": sorted(TOOLS), "can_approve": True}
+        client.approvals.return_value = []
+        nodes = [
+            {
+                "id": "node_fixture",
+                "name": "fixture",
+                "online": True,
+                "admin": False,
+                "platform": "Windows",
+                "tools": sorted(TOOLS),
+            },
+            {
+                "id": "node_other",
+                "name": "other",
+                "online": True,
+                "admin": False,
+                "platform": "Windows",
+                "tools": sorted(TOOLS),
+            },
+        ]
+        client.nodes.return_value = nodes
+        app.client = client
+        app.backend_healthy = True
+        app.capabilities = client.tools.return_value
+        app.nodes = {node["id"]: node for node in nodes}
+        app.target = "node_fixture"
+        app.write("first tab")
+        await app.action_new_tab()
+        await pilot.pause()
+        assert len(app.tabs_state) == 2
+        assert app.active_tab.target == "node_fixture"
+        await app.execute(parse_command("/use other"))
+        assert app.active_tab.target == "node_other"
+        assert app.tabs_state["chat-tab-1"].target == "node_fixture"
+        app.write("second tab")
+        await pilot.pause()
+        active = "".join(line.text for line in app.query_one("#transcript", RichLog).lines)
+        assert "second tab" in active and "first tab" not in active
+        app.activate_tab("chat-tab-1")
+        await pilot.pause()
+        first = "".join(line.text for line in app.query_one("#transcript", RichLog).lines)
+        assert "first tab" in first and "second tab" not in first
+        assert app.target == "node_fixture"
+        assert "fixture" in app.query_one("#prompt", Input).placeholder
+
+
+async def test_close_tab_switches_to_neighbor_and_keeps_one_tab(tmp_path: Path):
+    app = TerminalController(tmp_path / ".env", autoconnect=False)
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        assert len(app.tabs_state) == 2
+        second = app.active_tab.id
+        await pilot.press("ctrl+w")
+        await pilot.pause()
+        assert len(app.tabs_state) == 1
+        assert app.active_tab.id != second
+        await app.action_close_tab()
+        assert len(app.tabs_state) == 1
+
+
+async def test_tab_strip_places_plus_after_last_tab_and_hover_close_works(tmp_path: Path):
+    app = TerminalController(tmp_path / ".env", autoconnect=False)
+    async with app.run_test(size=(110, 36)) as pilot:
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+        tabs = list(app.query(ChatTab))
+        plus = app.query_one("#new-tab", Static)
+        assert len(tabs) == 2
+        assert plus.region.x >= tabs[-1].region.right
+        assert plus.region.y == tabs[-1].region.y
+
+        first_close = tabs[0].query_one(".tab-close", Static)
+        before = first_close.styles.color
+        await pilot.hover(tabs[0])
+        await pilot.pause()
+        assert first_close.styles.color != before
+        await pilot.hover(first_close)
+        await pilot.pause()
+        assert first_close.styles.color == Color.parse("#e4978d")
+
+        await pilot.click(tabs[0].query_one(".tab-close", Static))
+        await pilot.pause()
+        assert len(app.tabs_state) == 1
+        assert tabs[0].id not in app.tabs_state
+
+        await pilot.click("#new-tab")
+        await pilot.pause()
+        assert len(app.tabs_state) == 2
+
+
+async def test_open_without_arguments_uses_installed_application_picker(tmp_path: Path):
+    app = TerminalController(tmp_path / ".env", autoconnect=False)
+    async with app.run_test(size=(110, 36)) as pilot:
+        client = AsyncMock()
+        client.request.return_value = {"status": "ok"}
+        client.tools.return_value = {"tools": sorted(TOOLS), "can_approve": True}
+        client.approvals.return_value = []
+        node = {
+            "id": "node_fixture",
+            "name": "fixture",
+            "online": True,
+            "admin": False,
+            "platform": "Windows",
+            "tools": sorted(TOOLS),
+        }
+        client.nodes.return_value = [node]
+        client.checked.return_value = {
+            "ok": True,
+            "applications_listed": True,
+            "applications": [
+                {"name": "Google Chrome", "app": r"C:\Start\Chrome.lnk", "source": "start_menu"},
+                {"name": "Notepad", "app": r"C:\Start\Notepad.lnk", "source": "start_menu"},
+            ],
+        }
+        client.call.return_value = {"ok": True}
+        app.client = client
+        app.backend_healthy = True
+        app.capabilities = client.tools.return_value
+        app.nodes = {node["id"]: node}
+        app.target = node["id"]
+        app.dispatch("/open")
+        await pilot.pause()
+        dialog = app.screen
+        assert isinstance(dialog, ApplicationPicker)
+        dialog.query_one("#application-search", Input).value = "chrome"
+        await pilot.press("enter")
+        await pilot.pause()
+        client.checked.assert_awaited_once_with("node_fixture", "open", {"list": True})
+        client.call.assert_awaited_once()
+        assert client.call.call_args.args[:3] == (
+            "node_fixture",
+            "open",
+            {"app": r"C:\Start\Chrome.lnk", "arguments": []},
+        )
+        assert client.call.call_args.args[3] == 120
 
 
 async def test_refresh_does_not_restore_disconnected_session(tmp_path: Path):

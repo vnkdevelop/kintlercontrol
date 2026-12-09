@@ -6,13 +6,19 @@ import sys
 from pathlib import Path
 
 from agent.modules import executor
-from agent.modules.applications import find_installed
+from agent.modules.applications import find_installed, list_installed
 from common.protocol import ProtocolError
 
 MAX_RESULT = 160 * 1024
 
 
 def open_application(args: dict, root: Path) -> dict:
+    if args == {"list": True}:
+        return {
+            "ok": True,
+            "applications": list_installed(),
+            "applications_listed": True,
+        }
     if set(args) - {"app", "arguments"}:
         raise ProtocolError("Invalid open arguments")
     app = args.get("app")

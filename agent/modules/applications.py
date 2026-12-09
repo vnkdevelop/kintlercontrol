@@ -1,3 +1,5 @@
+import os
+import sys
 import time
 from pathlib import Path
 
@@ -56,6 +58,83 @@ def find_in_folders(
             "Several installed applications match this name; use the full executable path"
         )
     return next(iter(found.values()), None)
+
+
+def list_in_folders(folders: list[Path], timeout: float = 10) -> list[dict]:
+    pending = [(path, 0) for path in folders]
+    deadline = time.monotonic() + timeout
+    count = 0
+    entries: dict[str, dict] = {}
+    while pending:
+        folder, depth = pending.pop()
+        try:
+            children = list(folder.iterdir())
+        except OSError:
+            continue
+        for path in children:
+            count += 1
+            if count > 10000 or time.monotonic() > deadline:
+                raise ProtocolError(
+                    "Application search limit reached; use the full executable path"
+                )
+            if path.is_symlink() or path.is_junction():
+                continue
+            if path.is_dir():
+                if depth >= 16:
+                    raise ProtocolError(
+                        "Application search depth reached; use the full executable path"
+                    )
+                pending.append((path, depth + 1))
+            elif path.is_file() and path.suffix.casefold() == ".lnk":
+                app = str(path)
+                entries[app.casefold()] = {
+                    "name": path.stem,
+                    "app": app,
+                    "source": "start_menu",
+                }
+    return list(entries.values())
+
+
+def app_paths() -> list[dict]:
+    if sys.platform != "win32":
+        return []
+    import winreg
+
+    entries: dict[str, dict] = {}
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            root = winreg.OpenKey(hive, r"Software\Microsoft\Windows\CurrentVersion\App Paths")
+        except OSError:
+            continue
+        with root:
+            for index in range(winreg.QueryInfoKey(root)[0]):
+                try:
+                    name = winreg.EnumKey(root, index)
+                    with winreg.OpenKey(root, name) as key:
+                        app, _ = winreg.QueryValueEx(key, "")
+                except OSError:
+                    continue
+                app = os.path.expandvars(str(app))
+                if name and Path(app).is_file():
+                    entries[app.casefold()] = {
+                        "name": name,
+                        "app": app,
+                        "source": "app_paths",
+                    }
+    return list(entries.values())
+
+
+def list_installed(limit: int = 500) -> list[dict]:
+    if sys.platform != "win32":
+        raise ProtocolError("Application search requires an interactive Windows desktop")
+    entries: dict[str, dict] = {}
+    for row in [*list_in_folders(start_menu_folders()), *app_paths()]:
+        entries.setdefault(row["app"].casefold(), row)
+    rows = sorted(
+        entries.values(),
+        key=lambda row: (row["name"].casefold(), row["source"], row["app"].casefold()),
+    )
+    return rows[:limit]
 
 
 def find_installed(name: str) -> tuple[str, str, str | None] | None:

@@ -46,10 +46,10 @@ def test_operator_desktop_keeps_json_and_headed_policy():
         "/desktop snapshot []",
         "/desktop snapshot {bad}",
         '/desktop click {"headed":"true"}',
-        "/open",
     ):
         with pytest.raises(ValueError):
             parse_command(value)
+    assert parse_command("/open").args == {"app": "", "arguments": []}
 
 
 async def test_mcp_open_and_desktop_forward_only_selected_device():
@@ -137,6 +137,8 @@ def test_source_windows_open_does_not_interpolate_shell(tmp_path, monkeypatch):
         {"app": "app.exe", "arguments": "a"},
         {"app": "app.exe", "arguments": [1]},
         {"app": "app.exe", "binary": "other"},
+        {"list": "true"},
+        {"list": True, "app": "app.exe"},
     ],
 )
 def test_invalid_open_never_starts_a_process(tmp_path, monkeypatch, args):
@@ -144,6 +146,20 @@ def test_invalid_open_never_starts_a_process(tmp_path, monkeypatch, args):
     monkeypatch.setattr(os, "startfile", start, raising=False)
     with pytest.raises(ProtocolError):
         open_application(args, tmp_path)
+    start.assert_not_called()
+
+
+def test_open_list_returns_catalog_without_launching(tmp_path, monkeypatch):
+    start = Mock()
+    monkeypatch.setattr(os, "startfile", start, raising=False)
+    catalog = [{"name": "Chrome", "app": r"C:\Start\Chrome.lnk", "source": "start_menu"}]
+    monkeypatch.setattr("agent.modules.desktop.list_installed", Mock(return_value=catalog))
+    result = open_application({"list": True}, tmp_path)
+    assert result == {
+        "ok": True,
+        "applications": catalog,
+        "applications_listed": True,
+    }
     start.assert_not_called()
 
 

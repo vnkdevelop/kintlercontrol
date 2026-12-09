@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "kintler-agent"
-version = "1.6.3"
+version = "1.6.4"
 dependencies = [
  "agent-desktop-core",
  "agent-desktop-windows",

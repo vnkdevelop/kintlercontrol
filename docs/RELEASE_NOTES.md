@@ -1,4 +1,11 @@
-# KintlerControl 1.6.3
+# KintlerControl 1.6.4
+
+- Make Controller `--mcp` startup lazy and resilient: defer `.env` loading and relay login until the first MCP tool call so `initialize` and `tools/list` never hang or crash when the relay is temporarily offline or not yet configured.
+- Protect stdio MCP transport and Windows `--windowed` headless modes (`--mcp`, `--probe`, `--mcp-config`, `--install-skill`, `--installation-info`, `--deploy`): handle closed/broken pipes without crashing `anyio.TaskGroup`, fall back `stderr` to `os.devnull` when unattached, bound `/api/auth/logout` on shutdown, and suppress PyInstaller modal error dialogs (`Unhandled exception in script`) in background CLI/MCP modes.
+- Add multi-tab Controller chat UI (`+`/`×` tab bar, `Ctrl+T`, `Ctrl+W`, `Ctrl+Tab`/`Ctrl+Shift+Tab`) with independent per-tab target device, draft, transcript and cancellable running jobs.
+- Add searchable installed-application picker for `/open` (Start menu shortcuts and App Paths) and enhance `/kill` open-application detection by excluding DWM-cloaked windows and grouping child processes to their application root.
+
+## Preserved 1.6.3 functionality
 
 - Automatically expire audit records after 30 days and retain at most 100,000 records. Configure positive limits through `KINTLER_AUDIT_RETENTION_DAYS` and `KINTLER_AUDIT_MAX_ROWS` in the server's local `.env`.
 - Enforce the row cap in the same transaction as each audit write. Expiry cleanup runs at startup and hourly, draining old records in bounded 1,000-row batches without deleting device identities or registrations.

@@ -24,9 +24,11 @@ def main() -> None:
             encoding="utf-8",
         )
         return
-    if "--env" not in sys.argv:
+    if not any(arg == "--env" or arg.startswith("--env=") for arg in sys.argv[1:]):
         sys.argv.extend(["--env", str(profile("controller"))])
     original_in, original_out = sys.stdin, sys.stdout
+    if original_in is None or original_out is None:
+        raise RuntimeError("MCP mode requires redirected stdin/stdout from the AI client")
     private_in = os.fdopen(os.dup(original_in.fileno()), "r", encoding="utf-8", errors="replace")
     try:
         private_out = os.fdopen(os.dup(original_out.fileno()), "w", encoding="utf-8")

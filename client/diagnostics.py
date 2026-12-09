@@ -1,13 +1,28 @@
 import asyncio
+from typing import Any, Protocol
 
 import aiohttp
 
-from client.kintler_sdk import KintlerClient
 from common.protocol import ProtocolError
 
 
+class DiagnosticsClient(Protocol):
+    async def nodes(self) -> list[dict]: ...
+
+    async def tools(self) -> dict: ...
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        auth: bool = True,
+        renew: bool = True,
+    ) -> dict[str, Any]: ...
+
+
 async def connection_snapshot(
-    client: KintlerClient, node: str = "", required_tools: list[str] | None = None
+    client: DiagnosticsClient, node: str = "", required_tools: list[str] | None = None
 ) -> dict:
     scope = {
         "commands": "explicit_remote_node",
@@ -102,7 +117,15 @@ async def connection_snapshot(
             "can_approve": capabilities.get("can_approve") is True,
             "scope": scope,
         }
-    except (aiohttp.ClientError, ProtocolError, TimeoutError, ValueError, KeyError, TypeError):
+    except (
+        aiohttp.ClientError,
+        ProtocolError,
+        TimeoutError,
+        ValueError,
+        KeyError,
+        TypeError,
+        OSError,
+    ):
         return {
             "ok": False,
             "connected": False,

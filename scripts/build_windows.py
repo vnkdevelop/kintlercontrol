@@ -123,6 +123,10 @@ def main() -> None:
                     "textual",
                     "--copy-metadata",
                     "textual",
+                    "--hidden-import",
+                    "textual.widgets._tab",
+                    "--hidden-import",
+                    "textual.widgets._tabs",
                     "--add-data",
                     f"{output / 'KintlerAgent.exe'};embedded",
                 ]

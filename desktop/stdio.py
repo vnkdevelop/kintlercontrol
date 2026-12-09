@@ -1,9 +1,11 @@
+import contextlib
 import ctypes
 import io
 import os
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import IO
 
 
 def windows_stream(kind: int, read: bool) -> io.TextIOWrapper:
@@ -25,6 +27,8 @@ def windows_stream(kind: int, read: bool) -> io.TextIOWrapper:
         ctypes.c_ulong,
     ]
     kernel.DuplicateHandle.restype = ctypes.c_int
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.restype = ctypes.c_int
     handle = kernel.GetStdHandle(kind & 0xFFFFFFFF)
     if handle in {None, ctypes.c_void_p(-1).value}:
         raise RuntimeError("MCP mode requires redirected stdin/stdout from the AI client")
@@ -32,9 +36,13 @@ def windows_stream(kind: int, read: bool) -> io.TextIOWrapper:
     duplicate = ctypes.c_void_p()
     if not kernel.DuplicateHandle(process, handle, process, ctypes.byref(duplicate), 0, False, 2):
         raise RuntimeError("Cannot duplicate the MCP stdio handle")
-    descriptor = msvcrt.open_osfhandle(
-        int(duplicate.value or 0), os.O_BINARY | (os.O_RDONLY if read else os.O_WRONLY)
-    )
+    try:
+        descriptor = msvcrt.open_osfhandle(
+            int(duplicate.value or 0), os.O_BINARY | (os.O_RDONLY if read else os.O_WRONLY)
+        )
+    except BaseException:
+        kernel.CloseHandle(duplicate)
+        raise
     raw = os.fdopen(descriptor, "rb" if read else "wb", buffering=0)
     return io.TextIOWrapper(raw, encoding="utf-8", errors="replace", line_buffering=True)
 
@@ -42,7 +50,7 @@ def windows_stream(kind: int, read: bool) -> io.TextIOWrapper:
 @contextmanager
 def restored_stdio() -> Iterator[None]:
     previous = (sys.stdin, sys.stdout, sys.stderr)
-    owned = []
+    owned: list[IO[str]] = []
     try:
         for name, kind, read in (
             ("stdin", -10, True),
@@ -50,11 +58,17 @@ def restored_stdio() -> Iterator[None]:
             ("stderr", -12, False),
         ):
             if getattr(sys, name) is None:
-                stream = windows_stream(kind, read)
+                try:
+                    stream: IO[str] = windows_stream(kind, read)
+                except (RuntimeError, OSError):
+                    if name != "stderr":
+                        raise
+                    stream = open(os.devnull, "w", encoding="utf-8", errors="replace")
                 setattr(sys, name, stream)
                 owned.append(stream)
         yield
     finally:
         sys.stdin, sys.stdout, sys.stderr = previous
         for stream in owned:
-            stream.close()
+            with contextlib.suppress(ValueError, OSError):
+                stream.close()

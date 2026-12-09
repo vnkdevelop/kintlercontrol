@@ -19,6 +19,7 @@ from mcp.types import ImageContent, TextContent
 
 from agent.fingerprint import node_id
 from agent.modules.executor import terminate
+from agent.modules.processes import processes
 from client.kintler_sdk import ClientSettings, KintlerClient
 from common.identity import new_private_key, protect, public_key
 from common.protocol import TOOLS
@@ -331,6 +332,55 @@ async def desktop_checks(
         assert not blocked["ok"], blocked
         image = await session.call_tool("screenshot", {"node": node})
         assert not image.isError and any(isinstance(item, ImageContent) for item in image.content)
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        user32.FindWindowW.restype = ctypes.c_void_p
+        user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+        handle = user32.FindWindowW(None, title)
+        owner = ctypes.c_ulong()
+        user32.GetWindowThreadProcessId(handle, ctypes.byref(owner))
+        assert handle and owner.value in {
+            pid,
+            *(child.pid for child in fixture.children(recursive=True)),
+        }
+        application = psutil.Process(owner.value)
+
+        async def check_application_list(expected: bool) -> dict | None:
+            args = {"applications_only": True, "sort": "pid", "limit": 500}
+            native = await client.checked(node, "ps", args)
+            python = await asyncio.to_thread(processes, args)
+            for listing in (native, python):
+                assert listing["applications_only"] is True
+                assert all(row["is_application"] is True for row in listing["processes"])
+                rows = [row for row in listing["processes"] if row["pid"] == application.pid]
+                assert bool(rows) is expected
+                if rows:
+                    assert len(rows) == 1
+                    assert abs(rows[0]["created"] - application.create_time()) < 0.01
+            return next((row for row in native["processes"] if row["pid"] == application.pid), None)
+
+        await check_application_list(True)
+        user32.ShowWindow(handle, 6)
+        await check_application_list(True)
+        user32.ShowWindow(handle, 0)
+        await check_application_list(False)
+        user32.ShowWindow(handle, 4)
+        user32.SetWindowLongW(handle, -20, 0x80)
+        await check_application_list(False)
+        user32.SetWindowLongW(handle, -20, 0)
+        selected = await check_application_list(True)
+        assert selected is not None
+        assert (
+            await client.checked(
+                node, "kill", {"pid": selected["pid"], "created": selected["created"]}
+            )
+        )["ok"]
+        await asyncio.to_thread(application.wait, 5)
+        print(
+            "PASS: application picker lists open/minimized apps, excludes hidden/tool windows, preserves process identity, and terminates only the fixture."
+        )
         print(
             "PASS: embedded desktop over packaged MCP: open, snapshot/ref, Unicode set/get, headed click, batch stop-on-error, session isolation, physical-input policy, visible MCP image."
         )

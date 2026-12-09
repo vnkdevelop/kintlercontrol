@@ -1,15 +1,20 @@
 import argparse
+import asyncio
 import base64
 import io
 import json
+import sys
 import tempfile
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import IO, Any
 
+import anyio
 from dotenv import load_dotenv
 from mcp.server.fastmcp import Context, FastMCP
+from mcp.server.stdio import stdio_server
 from mcp.types import ImageContent, TextContent
 
 from client.diagnostics import connection_snapshot
@@ -18,16 +23,117 @@ from common.protocol import ProtocolError
 from desktop.installation import installation_information
 from desktop.presets import message_command
 
+_env_path: Path | None = None
+
+
+class LazyKintlerClient:
+    def __init__(self, env_path: Path | None = None) -> None:
+        self._env_path = env_path
+        self._lock = asyncio.Lock()
+        self._client: KintlerClient | None = None
+
+    async def _ensure(self) -> KintlerClient:
+        if self._client is not None:
+            return self._client
+        async with self._lock:
+            if self._client is not None:
+                return self._client
+            if self._env_path is not None:
+                load_dotenv(self._env_path, override=False)
+            client = KintlerClient(replace(ClientSettings.from_env(), origin="mcp"))
+            await client.__aenter__()
+            self._client = client
+            return client
+
+    async def close(self) -> None:
+        async with self._lock:
+            client, self._client = self._client, None
+        if client is not None:
+            await client.__aexit__()
+
+    async def nodes(self) -> list[dict]:
+        return await (await self._ensure()).nodes()
+
+    async def tools(self) -> dict:
+        return await (await self._ensure()).tools()
+
+    async def resolve(self, node: str) -> str:
+        return await (await self._ensure()).resolve(node)
+
+    async def call(
+        self,
+        node: str,
+        tool: str,
+        args: dict | None = None,
+        timeout: float = 120,
+        on_output: Callable[[str, str], Awaitable[None]] | None = None,
+    ) -> dict:
+        return await (await self._ensure()).call(node, tool, args, timeout, on_output)
+
+    async def checked(self, node: str, tool: str, args: dict) -> dict:
+        return await (await self._ensure()).checked(node, tool, args)
+
+    async def upload(
+        self, node: str, source: str | Path, destination: str, overwrite: bool = False
+    ) -> dict:
+        return await (await self._ensure()).upload(node, source, destination, overwrite)
+
+    async def download(
+        self, node: str, source: str, destination: str | Path, overwrite: bool = False
+    ) -> dict:
+        return await (await self._ensure()).download(node, source, destination, overwrite)
+
+    async def request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        auth: bool = True,
+        renew: bool = True,
+    ) -> dict[str, Any]:
+        return await (await self._ensure()).request(method, path, payload, auth, renew)
+
+
+class _SafeStdin(anyio.AsyncFile[str]):
+    async def readline(self) -> str:
+        try:
+            return await super().readline()
+        except (BrokenPipeError, OSError, ValueError):
+            return ""
+
+    async def read(self, size: int = -1) -> str:
+        try:
+            return await super().read(size)
+        except (BrokenPipeError, OSError, ValueError):
+            return ""
+
+
+class _SafeStdout(anyio.AsyncFile[str]):
+    async def write(self, b: str) -> int:
+        try:
+            return await super().write(b)
+        except (BrokenPipeError, OSError, ValueError) as error:
+            raise anyio.ClosedResourceError from error
+
+    async def flush(self) -> None:
+        try:
+            await super().flush()
+        except (BrokenPipeError, OSError, ValueError) as error:
+            raise anyio.ClosedResourceError from error
+
 
 @dataclass
 class Runtime:
-    client: KintlerClient
+    client: LazyKintlerClient
 
 
 @asynccontextmanager
 async def lifespan(server: FastMCP) -> AsyncIterator[Runtime]:
-    async with KintlerClient(replace(ClientSettings.from_env(), origin="mcp")) as client:
+    client = LazyKintlerClient(_env_path)
+    try:
         yield Runtime(client)
+    finally:
+        await client.close()
 
 
 mcp = FastMCP(
@@ -37,7 +143,7 @@ mcp = FastMCP(
 )
 
 
-def sdk(ctx: Context) -> KintlerClient:
+def sdk(ctx: Context) -> LazyKintlerClient:
     return ctx.request_context.lifespan_context.client
 
 
@@ -228,12 +334,43 @@ async def tasks(
     )
 
 
+async def _run_stdio() -> None:
+    stdin_fp: IO[str] = (
+        io.TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace")
+        if hasattr(sys.stdin, "buffer")
+        else sys.stdin
+    )
+    stdout_fp: IO[str] = (
+        io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8")
+        if hasattr(sys.stdout, "buffer")
+        else sys.stdout
+    )
+    async with stdio_server(stdin=_SafeStdin(stdin_fp), stdout=_SafeStdout(stdout_fp)) as (
+        read_stream,
+        write_stream,
+    ):
+        await mcp._mcp_server.run(
+            read_stream,
+            write_stream,
+            mcp._mcp_server.create_initialization_options(),
+        )
+
+
+def serve_stdio() -> None:
+    try:
+        anyio.run(_run_stdio)
+    except* (anyio.ClosedResourceError, anyio.BrokenResourceError, BrokenPipeError, EOFError):
+        pass
+
+
 def main() -> None:
+    global _env_path
     parser = argparse.ArgumentParser(description="Kintler MCP stdio bridge for AI clients")
     parser.add_argument("--env", default=".env", help="Absolute path to operator .env recommended")
     args = parser.parse_args()
-    load_dotenv(args.env)
-    mcp.run(transport="stdio")
+    _env_path = Path(args.env)
+    load_dotenv(_env_path)
+    serve_stdio()
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import aiohttp
@@ -36,21 +37,47 @@ async def check(path: Path, node: str, result: Path) -> None:
 
 
 async def self_test(path: Path, role: str = "controller") -> None:
+    from unittest.mock import AsyncMock
+
+    from textual.widgets import Input, OptionList
+
     from desktop.terminal_controller import ProcessPicker, TerminalController
 
     app = TerminalController(autoconnect=False)
     async with app.run_test(size=(110, 36)) as pilot:
-        await app.push_screen(
-            ProcessPicker(
-                [{"pid": 100, "name": "kintler-self-test.exe", "created": 123.25}],
-                "self-test",
-            )
-        )
+        client = AsyncMock(spec=KintlerClient)
+        app.client = client
+        app.target = "node_self_test"
+        app.capabilities = {"tools": ["ps", "kill"]}
+        app.nodes = {app.target: {"name": "self-test", "online": True, "tools": ["ps", "kill"]}}
+        client.checked.return_value = {
+            "ok": True,
+            "applications_only": True,
+            "processes": [
+                {
+                    "pid": 100,
+                    "name": "kintler-self-test.exe",
+                    "created": 123.25,
+                    "is_application": True,
+                },
+                {"pid": 101, "name": "background.exe", "created": 123.25},
+            ],
+        }
+        app.query_one("#prompt", Input).value = "/kill"
+        await pilot.press("enter")
         await pilot.pause()
         assert isinstance(app.screen, ProcessPicker)
+        assert app.screen.query_one("#process-list", OptionList).option_count == 1
+        client.checked.assert_awaited_once_with(
+            app.target, "ps", {"sort": "pid", "limit": 500, "applications_only": True}
+        )
+        client.call.assert_not_awaited()
         await pilot.press("escape")
         assert not app.screen.is_modal
-    path.write_text(json.dumps({"ok": True, "role": role, "terminal": True}), encoding="utf-8")
+    path.write_text(
+        json.dumps({"ok": True, "role": role, "terminal": True, "process_picker": True}),
+        encoding="utf-8",
+    )
 
 
 async def probe(path: Path, node: str = "") -> dict:
@@ -123,6 +150,25 @@ def setup_main() -> None:
         app.run()
 
 
+def _run_headless(action: Callable[[], int | None], label: str) -> None:
+    from desktop.stdio import restored_stdio
+
+    try:
+        with restored_stdio():
+            code = action()
+    except SystemExit:
+        raise
+    except KeyboardInterrupt:
+        raise SystemExit(0) from None
+    except BaseException as error:
+        if sys.stderr is not None:
+            with contextlib.suppress(OSError, ValueError):
+                print(f"{label}: {error}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
+    if code is not None:
+        raise SystemExit(code)
+
+
 def main() -> None:
     modes = {
         "--probe",
@@ -139,30 +185,23 @@ def main() -> None:
     if "--install-skill" in sys.argv or "--mcp-config" in sys.argv:
         mode = "--install-skill" if "--install-skill" in sys.argv else "--mcp-config"
         sys.argv.remove(mode)
-        from desktop.stdio import restored_stdio
-
         if mode == "--install-skill":
             from scripts.install_skill import main as integration_main
         else:
             from scripts.mcp_config import main as integration_main
-        with restored_stdio():
-            integration_main()
+        _run_headless(integration_main, "Kintler error")
         return
     if "--mcp" in sys.argv:
         sys.argv.remove("--mcp")
         from desktop.mcp_entry import main as mcp_main
-        from desktop.stdio import restored_stdio
 
-        with restored_stdio():
-            mcp_main()
+        _run_headless(mcp_main, "Kintler MCP error")
         return
     if "--deploy" in sys.argv:
         sys.argv.remove("--deploy")
-        from desktop.stdio import restored_stdio
         from scripts.deploy_remote import main as deploy_main
 
-        with restored_stdio():
-            deploy_main()
+        _run_headless(deploy_main, "Kintler deploy error")
         return
     if "--setup" in sys.argv:
         sys.argv.remove("--setup")
@@ -215,20 +254,23 @@ def main() -> None:
     args = parser.parse_args()
     if args.installation_info:
         from desktop.installation import installation_information
-        from desktop.stdio import restored_stdio
 
-        with restored_stdio():
+        def show_installation() -> None:
             json_stdout()
             print(json.dumps(installation_information(), ensure_ascii=False, indent=2))
+
+        _run_headless(show_installation, "Kintler installation info error")
         return
     if args.probe:
-        from desktop.stdio import restored_stdio
 
-        with restored_stdio():
+        def run_probe() -> int:
             json_stdout()
             result = asyncio.run(probe(args.env or profile("controller"), args.node or ""))
             print(json.dumps(result, ensure_ascii=False, indent=2))
-        raise SystemExit(0 if result["ok"] else 1)
+            return 0 if result["ok"] else 1
+
+        _run_headless(run_probe, "Kintler probe error")
+        return
     if args.activate_profile:
         activate_profile(args.activate_profile)
     elif args.create_shortcut:

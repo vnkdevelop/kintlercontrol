@@ -77,12 +77,15 @@ class KintlerClient:
 
     async def __aexit__(self, *args: Any) -> None:
         if self.http:
-            if self.token:
-                with contextlib.suppress(aiohttp.ClientError, ProtocolError, TimeoutError):
-                    await self.request("POST", "/api/auth/logout", auth=True, renew=False)
-            await self.http.close()
-            self.http = None
-            self.token = ""
+            try:
+                if self.token:
+                    with contextlib.suppress(aiohttp.ClientError, ProtocolError, TimeoutError):
+                        async with asyncio.timeout(2):
+                            await self.request("POST", "/api/auth/logout", auth=True, renew=False)
+            finally:
+                await self.http.close()
+                self.http = None
+                self.token = ""
         self._known_node_ids.clear()
         self._nodes_checked_at = 0.0
         self._inventory_session = ""
